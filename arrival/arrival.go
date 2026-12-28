@@ -1,0 +1,298 @@
+// Package arrival decides when the player has arrived somewhere.
+//
+// The game reports where the player is about 20 times a second, and the raw
+// location is not an arrival signal. It flickers while a ship crosses a
+// boundary, it names the destination before quantum travel ends, and it
+// changes system inside a jump tunnel. A Detector turns that into one Arrival
+// per place.
+//
+// The rules are a port of the ones in Star Big Title by GrakePCH
+// (https://github.com/GrakePch/star-big-title), used under its MIT license.
+package arrival
+
+import (
+	"math"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/warricksothr/sctel"
+	"github.com/warricksothr/sctel/telemetryv1"
+)
+
+const (
+	// settle is how long a location must hold still before it counts.
+	settle = 500 * time.Millisecond
+	// exitTimeout is how long to wait for a ship to leave a jump tunnel
+	// before treating the new system as somewhere it already was.
+	exitTimeout = 30 * time.Second
+	// exitSpeed, in m/s, is what a ship does as a tunnel throws it out.
+	exitSpeed = 500
+
+	// DefaultCooldown is the Cooldown of a Detector from New.
+	DefaultCooldown = time.Minute
+)
+
+var (
+	systemID  = regexp.MustCompile(`(?i)SolarSystem$`)
+	starID    = regexp.MustCompile(`(?i)Star$`)
+	gatewayID = regexp.MustCompile(`(?i)^RR_JP_`)
+	gateway   = regexp.MustCompile(`(?i)\bGateway$`)
+)
+
+// Place is a named location. ID is stable and does not depend on the
+// player's language. Name is what the player sees.
+type Place struct {
+	ID   string
+	Name string
+}
+
+// IsSystem reports whether the place is a whole star system.
+func (p Place) IsSystem() bool { return systemID.MatchString(p.ID) }
+
+// IsStar reports whether the place is a system's star. The game puts it
+// between the system and its planets, under nearly the same name.
+func (p Place) IsStar() bool { return starID.MatchString(p.ID) }
+
+// IsGateway reports whether the place is a jump point station.
+func (p Place) IsGateway() bool { return gatewayID.MatchString(p.ID) || gateway.MatchString(p.Name) }
+
+// Path is where something is, outermost first: system, star, planet, moon,
+// then the local place. An empty Path means the location is unknown.
+type Path []Place
+
+// Here returns the most specific place, or the zero Place for an empty path.
+func (p Path) Here() Place {
+	if len(p) == 0 {
+		return Place{}
+	}
+	return p[len(p)-1]
+}
+
+// Around returns the places surrounding Here, nearest first. It leaves out
+// the star, places without a name, and a name that repeats the one before it.
+func (p Path) Around() []Place {
+	var out []Place
+	last := p.Here().Name
+	for i := len(p) - 2; i >= 0; i-- {
+		if p[i].IsStar() || p[i].Name == "" || p[i].Name == last {
+			continue
+		}
+		out = append(out, p[i])
+		last = p[i].Name
+	}
+	return out
+}
+
+// PathOf returns where the player is in a frame.
+func PathOf(f *sctel.Frame) Path {
+	var path Path
+	for _, l := range f.GetActor().GetState().GetLocation().GetHierarchy() {
+		// Names can carry doubled and non-breaking spaces.
+		path = append(path, Place{ID: l.GetId(), Name: strings.Join(strings.Fields(l.GetDisplayName()), " ")})
+	}
+	return path
+}
+
+// Detector finds arrivals in a sequence of frames from one connection. Use a
+// new one, or Reset, after a reconnect. The zero value has no cooldown. It is
+// not safe for concurrent use.
+type Detector struct {
+	// Cooldown is how long a place stays quiet after it was announced.
+	Cooldown time.Duration
+
+	recent   map[string]time.Time
+	current  []string // IDs of the location last accepted; nil until known
+	pending  []string // a different location, waiting to settle
+	since    time.Time
+	deferred bool // current is a new arrival, held until quantum travel ends
+	jump     *jump
+	exit     *exit
+}
+
+// jump is a change of system that has not been confirmed by leaving the tunnel.
+type jump struct {
+	system string
+	start  time.Time
+	fast   int // consecutive frames above exitSpeed
+}
+
+// exit is the system a ship last jumped into, until it goes anywhere else.
+type exit struct {
+	system  Place
+	gateway string
+}
+
+// New returns a Detector with DefaultCooldown.
+func New() *Detector { return &Detector{Cooldown: DefaultCooldown} }
+
+// Reset forgets where the player is, so that the next location is taken as
+// where they already were. Cooldowns are kept.
+func (d *Detector) Reset() {
+	d.current, d.pending, d.deferred, d.jump, d.exit = nil, nil, false, nil, nil
+}
+
+// Next takes the next frame and the time it arrived. When the player has just
+// arrived somewhere it returns the path to that place and true.
+//
+// The first location after a connection, a respawn or a loading screen is
+// where the player already was, so it is not an arrival.
+func (d *Detector) Next(f *sctel.Frame, now time.Time) (Path, bool) {
+	pending, since, deferred := d.pending, d.since, d.deferred
+	d.pending, d.deferred = nil, false
+
+	if f.GetGame().GetState() != telemetryv1.GameState_GAME_STATE_IN_GAME || f.GetActor() == nil || lifeChanged(f) {
+		d.Reset()
+		return nil, false
+	}
+	path := PathOf(f)
+	if len(path) == 0 || slices.ContainsFunc(path, func(p Place) bool { return p.ID == "" }) {
+		if d.jump != nil {
+			d.jump.fast = 0
+		}
+		return nil, false
+	}
+	ids := make([]string, len(path))
+	for i, p := range path {
+		ids[i] = p.ID
+	}
+	menu := f.GetGame().GetMenuOpen()
+
+	// The system changes inside the tunnel. The origin stays current until
+	// the ship is out, so flipping back to it cancels the jump.
+	if len(d.current) > 0 && d.current[0] != ids[0] && (Place{ID: d.current[0]}).IsSystem() && path[0].IsSystem() {
+		return d.leaveTunnel(f, path, ids, now)
+	}
+	d.jump = nil
+	if d.current == nil || menu {
+		d.current = ids
+		if !d.atExit(path) {
+			d.exit = nil
+		}
+		return nil, false
+	}
+	here := path.Here()
+	if here.Name == "" {
+		return nil, false
+	}
+	// Moving outward, from a city to its planet, is leaving rather than
+	// arriving. It still changes where the next arrival is measured from.
+	outward := len(ids) <= len(d.current) && slices.Equal(ids, d.current[:len(ids)])
+	if outward && len(ids) == len(d.current) {
+		if !deferred {
+			return nil, false
+		}
+	} else {
+		if !slices.Equal(pending, ids) {
+			since = now
+		}
+		if now.Sub(since) < settle {
+			d.pending, d.since = ids, since
+			return nil, false
+		}
+		d.current = ids
+		if d.atExit(path) {
+			if here.IsGateway() {
+				d.exit.gateway = here.ID
+			}
+			return nil, false
+		}
+		d.exit = nil
+		if outward {
+			return nil, false
+		}
+	}
+	if quantum(f) == telemetryv1.QuantumTravelState_QUANTUM_TRAVEL_STATE_TRAVELING {
+		d.deferred = true
+		return nil, false
+	}
+	return d.announce(path, now)
+}
+
+// Where returns the path to name when asked where the player is now, whether
+// or not they just arrived. It is the deepest named place, except that a ship
+// fresh out of a jump tunnel is in the system rather than at its gateway. An
+// empty Path means the frame does not say.
+func (d *Detector) Where(f *sctel.Frame) Path {
+	path := PathOf(f)
+	if len(path) > 0 && d.atExit(path) && d.exit.system.Name != "" {
+		return path[:1]
+	}
+	for i := len(path) - 1; i >= 0; i-- {
+		if path[i].Name != "" {
+			return path[:i+1]
+		}
+	}
+	return nil
+}
+
+// leaveTunnel waits for two frames at the speed a tunnel throws ships out.
+func (d *Detector) leaveTunnel(f *sctel.Frame, path Path, ids []string, now time.Time) (Path, bool) {
+	system := path[0]
+	if d.jump == nil || d.jump.system != system.ID {
+		d.jump = &jump{system: system.ID, start: now}
+	}
+	speed := float64(f.GetVehicle().GetState().GetFlight().GetInstruments().GetSpeed())
+	// The game reports the largest float when an instrument has no reading.
+	if speed > exitSpeed && speed < math.MaxFloat32/2 && !f.GetGame().GetMenuOpen() &&
+		quantum(f) != telemetryv1.QuantumTravelState_QUANTUM_TRAVEL_STATE_TRAVELING {
+		d.jump.fast++
+	} else {
+		d.jump.fast = 0
+	}
+	elapsed := now.Sub(d.jump.start)
+	expired := elapsed >= exitTimeout
+	if !expired && (elapsed < settle || d.jump.fast < 2 || system.Name == "") {
+		return nil, false
+	}
+	// Accept the location even on a timeout, so the gateway is not announced
+	// late.
+	d.current, d.jump = ids, nil
+	d.exit = &exit{system: system}
+	if i := slices.IndexFunc(path, Place.IsGateway); i >= 0 {
+		d.exit.gateway = path[i].ID
+	}
+	if expired {
+		return nil, false
+	}
+	return d.announce(path[:1], now)
+}
+
+// atExit reports whether path is still the place a jump came out at.
+func (d *Detector) atExit(path Path) bool {
+	if d.exit == nil || d.exit.system.ID != path[0].ID {
+		return false
+	}
+	here := path.Here()
+	return len(path) == 1 || here.IsStar() ||
+		here.IsGateway() && (d.exit.gateway == "" || d.exit.gateway == here.ID)
+}
+
+func (d *Detector) announce(path Path, now time.Time) (Path, bool) {
+	id := path.Here().ID
+	if at, ok := d.recent[id]; ok && now.Sub(at) < d.Cooldown {
+		return nil, false
+	}
+	if d.recent == nil {
+		d.recent = make(map[string]time.Time)
+	}
+	d.recent[id] = now
+	return path, true
+}
+
+func quantum(f *sctel.Frame) telemetryv1.QuantumTravelState {
+	return f.GetVehicle().GetState().GetQuantumTravel().GetState()
+}
+
+func lifeChanged(f *sctel.Frame) bool {
+	return slices.ContainsFunc(f.GetEvents().GetEvents(), func(e *telemetryv1.GameEvent) bool {
+		switch e.GetType() {
+		case telemetryv1.GameEvent_GAME_EVENT_TYPE_ACTOR_SPAWN,
+			telemetryv1.GameEvent_GAME_EVENT_TYPE_ACTOR_DEAD,
+			telemetryv1.GameEvent_GAME_EVENT_TYPE_ACTOR_RESPAWN:
+			return true
+		}
+		return false
+	})
+}

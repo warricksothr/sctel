@@ -1,0 +1,12 @@
+# Build output
+/bin/
+/dist/
+*.test
+*.out
+coverage.*
+
+# Recordings hold where the player went
+*.sctel
+
+.DS_Store
+.idea

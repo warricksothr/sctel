@@ -1,0 +1,177 @@
+package arrival
+
+import (
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/warricksothr/sctel"
+	"github.com/warricksothr/sctel/telemetryv1"
+)
+
+const (
+	idle      = telemetryv1.QuantumTravelState_QUANTUM_TRAVEL_STATE_IDLE
+	traveling = telemetryv1.QuantumTravelState_QUANTUM_TRAVEL_STATE_TRAVELING
+	cooldown  = telemetryv1.QuantumTravelState_QUANTUM_TRAVEL_STATE_COOLDOWN
+)
+
+var (
+	space   = []string{"StantonSolarSystem"}
+	planet  = []string{"StantonSolarSystem", "StantonStar", "Stanton1"}
+	moon    = []string{"StantonSolarSystem", "StantonStar", "Stanton1", "Stanton1d"}
+	city    = []string{"StantonSolarSystem", "StantonStar", "Stanton1", "Lorville"}
+	nyxGate = []string{"NyxSolarSystem", "NyxStar", "RR_JP_NyxCastra"}
+	gate    = []string{"StantonSolarSystem", "StantonStar", "RR_JP_StantonMagnus"}
+)
+
+func at(ids []string, change ...func(*sctel.Frame)) *sctel.Frame {
+	loc := &telemetryv1.ActorLocation{}
+	for _, id := range ids {
+		loc.Hierarchy = append(loc.Hierarchy, &telemetryv1.LocationName{Id: id, DisplayName: id})
+	}
+	f := &sctel.Frame{
+		Game:  &telemetryv1.GameFrame{State: telemetryv1.GameState_GAME_STATE_IN_GAME},
+		Actor: &telemetryv1.ActorFrame{State: &telemetryv1.ActorState{Location: loc}},
+		Vehicle: &telemetryv1.VehicleFrame{State: &telemetryv1.VehicleState{
+			Flight:        &telemetryv1.VehicleFlight{Instruments: &telemetryv1.VehicleFlightInstruments{}},
+			QuantumTravel: &telemetryv1.VehicleQuantumTravel{State: idle},
+		}},
+	}
+	for _, c := range change {
+		c(f)
+	}
+	return f
+}
+
+func quantumIs(s telemetryv1.QuantumTravelState) func(*sctel.Frame) {
+	return func(f *sctel.Frame) { f.Vehicle.State.QuantumTravel.State = s }
+}
+
+func speed(v float32) func(*sctel.Frame) {
+	return func(f *sctel.Frame) { f.Vehicle.State.Flight.Instruments.Speed = v }
+}
+
+func menu(f *sctel.Frame) { f.Game.MenuOpen = true }
+
+func loading(f *sctel.Frame) { f.Game.State = telemetryv1.GameState_GAME_STATE_LOADING }
+
+// step is a frame at a time in milliseconds, and the place it should announce.
+type step struct {
+	ms    int
+	frame *sctel.Frame
+	want  string
+}
+
+func run(t *testing.T, d *Detector, steps []step) {
+	t.Helper()
+	start := time.Unix(1_800_000_000, 0)
+	for _, s := range steps {
+		path, _ := d.Next(s.frame, start.Add(time.Duration(s.ms)*time.Millisecond))
+		if got := path.Here().ID; got != s.want {
+			t.Fatalf("at %d ms: announced %q, want %q", s.ms, got, s.want)
+		}
+	}
+}
+
+func TestArrivals(t *testing.T) {
+	for name, steps := range map[string][]step{
+		"a location must hold for half a second": {
+			{0, at(space), ""}, {100, at(planet), ""}, {599, at(planet), ""}, {600, at(planet), "Stanton1"}, {650, at(planet), ""},
+		},
+		"the first location is where the player already was": {
+			{0, at(city), ""}, {1000, at(city), ""},
+		},
+		"moving outward is leaving, not arriving": {
+			{0, at(city), ""}, {10, at(planet), ""}, {600, at(planet), ""}, {700, at(space), ""}, {1300, at(space), ""},
+		},
+		"falling back to the planet does not hide the return to its moon": {
+			{0, at(moon), ""}, {10, at(space), ""}, {271, at(planet), ""}, {771, at(planet), ""}, {800, at(moon), ""}, {1300, at(moon), "Stanton1d"},
+		},
+		"a gap in the location starts the wait again": {
+			{0, at(space), ""}, {10, at(planet), ""}, {400, at(nil), ""}, {520, at(planet), ""}, {1019, at(planet), ""}, {1020, at(planet), "Stanton1"},
+		},
+		"quantum travel holds an arrival until it ends": {
+			{0, at(space), ""}, {100, at(planet, quantumIs(traveling)), ""}, {600, at(planet, quantumIs(traveling)), ""},
+			{800, at(planet, quantumIs(traveling)), ""}, {900, at(planet, quantumIs(cooldown)), "Stanton1"}, {950, at(planet), ""},
+		},
+		"a held arrival is dropped when the route changes": {
+			{0, at(space), ""}, {10, at(planet, quantumIs(traveling)), ""}, {510, at(planet, quantumIs(traveling)), ""},
+			{520, at(moon), ""}, {1020, at(moon), "Stanton1d"},
+		},
+		"a location reached behind the menu is not announced later": {
+			{0, at(space), ""}, {10, at(planet, menu), ""}, {900, at(planet), ""}, {1500, at(planet), ""},
+		},
+		"loading starts over": {
+			{0, at(space), ""}, {10, at(planet, loading), ""}, {600, at(planet), ""}, {1200, at(planet), ""},
+		},
+		"a jump announces the system once the ship is thrown out": {
+			{0, at(nyxGate), ""}, {10, at(gate), ""}, {600, at(gate), ""}, {650, at(gate, speed(1282)), ""},
+			{700, at(gate, speed(1200)), "StantonSolarSystem"}, {1300, at(gate), ""},
+		},
+		"a speed with no reading does not count as thrown out": {
+			{0, at(nyxGate), ""}, {10, at(gate), ""}, {600, at(gate, speed(3.4028235e38)), ""}, {650, at(gate, speed(3.4028235e38)), ""},
+		},
+		"flipping back to the first system cancels the jump": {
+			{0, at(nyxGate), ""}, {10, at(gate, speed(1282)), ""}, {60, at(gate, speed(1282)), ""},
+			{110, at(nyxGate, speed(1282)), ""}, {700, at(nyxGate, speed(1282)), ""},
+		},
+		"a jump that never speeds up is accepted silently": {
+			{0, at(nyxGate), ""}, {10, at(gate), ""}, {30010, at(gate), ""}, {30100, at(planet), ""}, {30600, at(planet), "Stanton1"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) { run(t, New(), steps) })
+	}
+}
+
+func TestCooldown(t *testing.T) {
+	visit := func(ms int, want string) []step {
+		return []step{{ms - 1200, at(space), ""}, {ms - 600, at(space), ""}, {ms - 500, at(planet), ""}, {ms, at(planet), want}}
+	}
+	d := New()
+	run(t, d, []step{{0, at(space), ""}})
+	run(t, d, visit(2000, "Stanton1"))
+	run(t, d, visit(61999, ""))
+	run(t, d, visit(64000, "Stanton1"))
+	d.Cooldown = 0
+	run(t, d, visit(66000, "Stanton1"))
+}
+
+func TestZeroDetector(t *testing.T) {
+	run(t, new(Detector), []step{{0, at(space), ""}, {10, at(planet), ""}, {510, at(planet), "Stanton1"}})
+}
+
+func TestAround(t *testing.T) {
+	path := Path{{"StantonSolarSystem", "Stanton System"}, {"StantonStar", "Stanton"}, {"Stanton4", "microTech"},
+		{"a", "Port"}, {"b", ""}, {"c", "Port"}, {"d", "Port"}}
+	want := []Place{{"Stanton4", "microTech"}, {"StantonSolarSystem", "Stanton System"}}
+	if got := path.Around(); !slices.Equal(got, want) {
+		t.Errorf("Around = %v, want %v", got, want)
+	}
+	if got := (Path{}).Around(); got != nil || (Path{}).Here() != (Place{}) {
+		t.Errorf("an empty path has surroundings: %v", got)
+	}
+}
+
+func TestWhere(t *testing.T) {
+	d := New()
+	unnamed := at(planet)
+	unnamed.Actor.State.Location.Hierarchy[2].DisplayName = " \u00a0"
+	if got := d.Where(unnamed).Here().ID; got != "StantonStar" {
+		t.Errorf("deepest place without a name: got %q", got)
+	}
+	if got := d.Where(at(nil)); got != nil {
+		t.Errorf("unknown location: got %v", got)
+	}
+	run(t, d, []step{{0, at(nyxGate), ""}, {10, at(gate), ""}, {600, at(gate, speed(900)), ""}, {650, at(gate, speed(900)), "StantonSolarSystem"}})
+	if got := d.Where(at(gate)).Here().ID; got != "StantonSolarSystem" {
+		t.Errorf("fresh out of a jump: got %q", got)
+	}
+}
+
+func TestPathOfCleansNames(t *testing.T) {
+	f := at([]string{"x"})
+	f.Actor.State.Location.Hierarchy[0].DisplayName = "  New\u00a0 Babbage "
+	if got := PathOf(f).Here().Name; got != "New Babbage" {
+		t.Errorf("got %q", got)
+	}
+}

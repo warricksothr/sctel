@@ -162,7 +162,14 @@ func TestWhere(t *testing.T) {
 	if got := d.Where(at(nil)); got != nil {
 		t.Errorf("unknown location: got %v", got)
 	}
-	run(t, d, []step{{0, at(nyxGate), ""}, {10, at(gate), ""}, {600, at(gate, speed(900)), ""}, {650, at(gate, speed(900)), "StantonSolarSystem"}})
+	run(t, d, []step{{0, at(nyxGate), ""}, {10, at(gate), ""}})
+	if !d.Jumping() {
+		t.Error("a change of system is not a jump")
+	}
+	run(t, d, []step{{600, at(gate, speed(900)), ""}, {650, at(gate, speed(900)), "StantonSolarSystem"}})
+	if d.Jumping() {
+		t.Error("still jumping after the exit")
+	}
 	if got := d.Where(at(gate)).Here().ID; got != "StantonSolarSystem" {
 		t.Errorf("fresh out of a jump: got %q", got)
 	}

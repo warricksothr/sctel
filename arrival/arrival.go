@@ -210,6 +210,10 @@ func (d *Detector) Next(f *sctel.Frame, now time.Time) (Path, bool) {
 	return d.announce(path, now)
 }
 
+// Jumping reports whether the ship appears to be inside a jump tunnel: the
+// system has changed, and the ship has not come out yet.
+func (d *Detector) Jumping() bool { return d.jump != nil }
+
 // Where returns the path to name when asked where the player is now, whether
 // or not they just arrived. It is the deepest named place, except that a ship
 // fresh out of a jump tunnel is in the system rather than at its gateway. An

@@ -123,6 +123,56 @@ func TestArrivals(t *testing.T) {
 	}
 }
 
+// toward is a frame of quantum travel to a place, with the seconds left.
+func toward(id string, eta float32) func(*sctel.Frame) {
+	return func(f *sctel.Frame) {
+		q := f.Vehicle.State.QuantumTravel
+		q.State, q.EtaSeconds = traveling, &eta
+		q.Destination = &telemetryv1.LocationName{Id: id, DisplayName: id}
+	}
+}
+
+func TestApproach(t *testing.T) {
+	nyx, levski := []string{"NyxSolarSystem"}, []string{"NyxSolarSystem", "Levski"}
+	for name, steps := range map[string][]step{
+		"a place that is still far away, once": {
+			{0, at(nyx), ""}, {100, at(nyx, toward("Levski", 3)), ""}, {3000, at(nyx, toward("Levski", .1)), ""},
+			{3100, at(nyx, quantumIs(cooldown)), ""}, {3599, at(nyx), ""}, {3600, at(nyx), "Levski"}, {3650, at(nyx), ""},
+			{95000, at(levski), ""}, {95500, at(levski), ""}, {96000, at(levski), ""},
+		},
+		"a city, instead of its planet": {
+			{0, at(space), ""}, {50, at(space, toward("Lorville", .05)), ""}, {100, at(planet), ""}, {650, at(planet), "Lorville"},
+			{700, at(planet), ""}, {5000, at(city), ""}, {5500, at(city), ""},
+		},
+		"a place the location already names": {
+			{0, at(space), ""}, {50, at(planet, toward("Stanton1", .6)), ""}, {600, at(planet, toward("Stanton1", .05)), ""},
+			{650, at(planet, quantumIs(cooldown)), "Stanton1"}, {1200, at(planet), ""},
+		},
+		"nothing when the travel is cut short": {
+			{0, at(nyx), ""}, {100, at(nyx, toward("Levski", 60)), ""}, {150, at(nyx, quantumIs(cooldown)), ""}, {900, at(nyx), ""},
+			{9000, at(levski), ""}, {9500, at(levski), "Levski"},
+		},
+		"nothing when the player leaves the seat": {
+			{0, at(nyx), ""}, {100, at(nyx, toward("Levski", .1)), ""},
+			{150, at(nyx, func(f *sctel.Frame) { f.Vehicle = nil }), ""}, {200, at(nyx), ""}, {900, at(nyx), ""},
+		},
+		"nothing while the location stays unknown": {
+			{0, at(nyx), ""}, {100, at(nyx, toward("Levski", .1)), ""}, {200, at(nil), ""}, {5300, at(nyx), ""}, {5900, at(nyx), ""},
+		},
+	} {
+		t.Run(name, func(t *testing.T) { run(t, New(), steps) })
+	}
+	d := New()
+	start := time.Unix(1_800_000_000, 0)
+	d.Next(at(nyx), start)
+	d.Next(at(nyx, toward("Levski", 0)), start.Add(time.Second))
+	d.Next(at(nyx), start.Add(2*time.Second))
+	path, _ := d.Next(at(nyx), start.Add(3*time.Second))
+	if len(path) != 2 || path.Around()[0].ID != "NyxSolarSystem" {
+		t.Errorf("Levski is announced as %v", path)
+	}
+}
+
 func TestCooldown(t *testing.T) {
 	visit := func(ms int, want string) []step {
 		return []step{{ms - 1200, at(space), ""}, {ms - 600, at(space), ""}, {ms - 500, at(planet), ""}, {ms, at(planet), want}}

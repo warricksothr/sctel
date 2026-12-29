@@ -2,6 +2,7 @@ package arrival
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -279,5 +280,40 @@ func TestPathOfCleansNames(t *testing.T) {
 	f.Actor.State.Location.Hierarchy[0].DisplayName = "  New\u00a0 Babbage "
 	if got := PathOf(f).Here().Name; got != "New Babbage" {
 		t.Errorf("got %q", got)
+	}
+}
+
+func TestTrace(t *testing.T) {
+	var lines []string
+	d := New()
+	d.Trace = func(s string) { lines = append(lines, s) }
+	stanton, mt := []string{"StantonSolarSystem"}, []string{"StantonSolarSystem", "Stanton4"}
+	var steps []step
+	for ms := 0; ms < 600; ms += 50 {
+		steps = append(steps, step{ms, at(stanton), ""})
+	}
+	for ms := 600; ms < 2000; ms += 50 {
+		steps = append(steps, step{ms, at(stanton, toward("PortTressler", float32(2000-ms)/1000)), ""})
+	}
+	for ms := 2000; ms < 4000; ms += 50 {
+		want := ""
+		if ms == 2500 {
+			want = "PortTressler"
+		}
+		steps = append(steps, step{ms, at(stanton, quantumIs(cooldown)), want})
+	}
+	for ms := 4000; ms < 6000; ms += 50 {
+		steps = append(steps, step{ms, at(mt), ""})
+	}
+	run(t, d, steps)
+	want := []string{
+		"already at StantonSolarSystem",
+		"quantum travel ended at PortTressler",
+		"arrived at PortTressler as quantum travel ended, at StantonSolarSystem",
+		"settling on Stanton4",
+		"Stanton4 is on the way to PortTressler",
+	}
+	if !slices.Equal(lines, want) {
+		t.Errorf("traced\n  %s\nwant\n  %s", strings.Join(lines, "\n  "), strings.Join(want, "\n  "))
 	}
 }

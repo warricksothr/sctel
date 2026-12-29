@@ -16,6 +16,7 @@
 package arrival
 
 import (
+	"fmt"
 	"math"
 	"regexp"
 	"slices"
@@ -132,6 +133,11 @@ type Detector struct {
 	// the destination.
 	Approach bool
 
+	// Trace, if set, is told why the Detector did what it did, once each time
+	// it decides something: a location settling, an arrival held back, a
+	// travel ending. The sentences are for people and may change.
+	Trace func(string)
+
 	travel     *travel
 	approach   *approach
 	approached *approached // announced on approach, and not reached yet
@@ -168,7 +174,7 @@ type approach struct {
 
 // approached is a destination announced as a travel ended.
 type approached struct {
-	id string
+	to Place
 	at time.Time
 }
 
@@ -185,6 +191,9 @@ func New() *Detector { return &Detector{Cooldown: DefaultCooldown, Approach: tru
 // where they already were. Cooldowns are kept, and so are the paths seen to
 // places.
 func (d *Detector) Reset() {
+	if d.current != nil {
+		d.tracef("starting over: the player may be anywhere")
+	}
 	d.current, d.pending, d.deferred, d.jump, d.exit = nil, nil, false, nil, nil
 	d.travel, d.approach, d.approached = nil, nil, nil
 }
@@ -206,8 +215,10 @@ func (d *Detector) Next(f *sctel.Frame, now time.Time) (Path, bool) {
 		switch waited := now.Sub(d.approach.since); {
 		case slices.ContainsFunc(here, func(p Place) bool { return p.ID == to.ID }):
 			d.approach = nil // the location was not late after all
+			d.tracef("the location already names %s", name(to))
 		case waited >= approachTimeout:
 			d.approach = nil
+			d.tracef("not announcing %s: the location never settled", name(to))
 		case waited < settle || len(here) == 0 || d.jump != nil || f.GetGame().GetMenuOpen():
 			// Whatever was reached is on the way, such as the planet of a
 			// city, and the destination is about to say so.
@@ -215,7 +226,8 @@ func (d *Detector) Next(f *sctel.Frame, now time.Time) (Path, bool) {
 		default:
 			d.approach = nil
 			if path, ok = d.announce(d.pathTo(here, to), now); ok {
-				d.approached = &approached{id: to.ID, at: now}
+				d.approached = &approached{to: to, at: now}
+				d.tracef("arrived at %s as quantum travel ended, at %s", name(to), name(here.Here()))
 			}
 			return path, ok
 		}
@@ -223,20 +235,24 @@ func (d *Detector) Next(f *sctel.Frame, now time.Time) (Path, bool) {
 	if !ok || d.approached == nil {
 		return path, ok
 	}
-	switch id := d.approached.id; {
-	case path.Here().ID == id:
+	to := d.approached.to
+	switch here := name(path.Here()); {
+	case path.Here().ID == to.ID:
 		// The location has caught up with what was announced.
 		d.approached = nil
+		d.tracef("the location caught up with %s", here)
 		return nil, false
-	case slices.ContainsFunc(path, func(p Place) bool { return p.ID == id }):
+	case slices.ContainsFunc(path, func(p Place) bool { return p.ID == to.ID }):
 		// Somewhere inside it, such as a hangar.
 		d.approached = nil
 	case now.Sub(d.approached.at) < onTheWay:
 		// On the way, such as the planet of a station.
+		d.tracef("%s is on the way to %s", here, name(to))
 		return nil, false
 	default:
 		// The player went somewhere else instead.
 		d.approached = nil
+		d.tracef("%s instead of %s", here, name(to))
 	}
 	return path, ok
 }
@@ -276,8 +292,13 @@ func (d *Detector) follow(f *sctel.Frame, now time.Time) {
 		}
 	case telemetryv1.QuantumTravelState_QUANTUM_TRAVEL_STATE_IDLE,
 		telemetryv1.QuantumTravelState_QUANTUM_TRAVEL_STATE_COOLDOWN:
-		if d.travel != nil && d.travel.end.Sub(now) <= onTime && now.Sub(d.travel.end) <= approachTimeout {
-			d.approach = &approach{to: d.travel.to, since: now}
+		switch t := d.travel; {
+		case t == nil:
+		case t.end.Sub(now) <= onTime && now.Sub(t.end) <= approachTimeout:
+			d.approach = &approach{to: t.to, since: now}
+			d.tracef("quantum travel ended at %s", name(t.to))
+		default:
+			d.tracef("quantum travel to %s ended %s from its planned end", name(t.to), t.end.Sub(now).Round(100*time.Millisecond).Abs())
 		}
 		d.travel = nil
 	default:
@@ -314,6 +335,12 @@ func (d *Detector) reached(f *sctel.Frame, now time.Time) (Path, bool) {
 	}
 	d.jump = nil
 	if d.current == nil || menu {
+		switch {
+		case d.current == nil:
+			d.tracef("already at %s", name(path.Here()))
+		case !slices.Equal(d.current, ids):
+			d.tracef("%s, behind the menu", name(path.Here()))
+		}
 		d.current = ids
 		d.learn(path)
 		if !d.atExit(path) {
@@ -335,6 +362,7 @@ func (d *Detector) reached(f *sctel.Frame, now time.Time) (Path, bool) {
 	} else {
 		if !slices.Equal(pending, ids) {
 			since = now
+			d.tracef("settling on %s", name(here))
 		}
 		if now.Sub(since) < settle {
 			d.pending, d.since = ids, since
@@ -346,14 +374,19 @@ func (d *Detector) reached(f *sctel.Frame, now time.Time) (Path, bool) {
 			if here.IsGateway() {
 				d.exit.gateway = here.ID
 			}
+			d.tracef("%s is where the jump came out", name(here))
 			return nil, false
 		}
 		d.exit = nil
 		if outward {
+			d.tracef("leaving, for %s", name(here))
 			return nil, false
 		}
 	}
 	if quantum(f) == telemetryv1.QuantumTravelState_QUANTUM_TRAVEL_STATE_TRAVELING {
+		if !deferred {
+			d.tracef("%s waits for quantum travel to end", name(here))
+		}
 		d.deferred = true
 		return nil, false
 	}
@@ -386,6 +419,7 @@ func (d *Detector) leaveTunnel(f *sctel.Frame, path Path, ids []string, now time
 	system := path[0]
 	if d.jump == nil || d.jump.system != system.ID {
 		d.jump = &jump{system: system.ID, start: now}
+		d.tracef("a jump into %s; waiting to leave the tunnel", name(system))
 	}
 	speed := float64(f.GetVehicle().GetState().GetFlight().GetInstruments().GetSpeed())
 	// The game reports the largest float when an instrument has no reading.
@@ -409,6 +443,7 @@ func (d *Detector) leaveTunnel(f *sctel.Frame, path Path, ids []string, now time
 		d.exit.gateway = path[i].ID
 	}
 	if expired {
+		d.tracef("never saw the ship leave the tunnel; taking %s as where it already was", name(system))
 		return nil, false
 	}
 	return d.announce(path[:1], now)
@@ -427,6 +462,7 @@ func (d *Detector) atExit(path Path) bool {
 func (d *Detector) announce(path Path, now time.Time) (Path, bool) {
 	id := path.Here().ID
 	if at, ok := d.recent[id]; ok && now.Sub(at) < d.Cooldown {
+		d.tracef("%s was announced %s ago", name(path.Here()), now.Sub(at).Round(time.Second))
 		return nil, false
 	}
 	if d.recent == nil {
@@ -434,6 +470,20 @@ func (d *Detector) announce(path Path, now time.Time) (Path, bool) {
 	}
 	d.recent[id] = now
 	return path, true
+}
+
+func (d *Detector) tracef(format string, args ...any) {
+	if d.Trace != nil {
+		d.Trace(fmt.Sprintf(format, args...))
+	}
+}
+
+// name is how a trace names a place.
+func name(p Place) string {
+	if p.Name == "" {
+		return p.ID
+	}
+	return p.Name
 }
 
 func quantum(f *sctel.Frame) telemetryv1.QuantumTravelState {

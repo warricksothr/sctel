@@ -104,7 +104,8 @@ func TestRecordAndReplay(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "flight.sctel")
 	rec := begin(t, "record", "-addr", addr, file)
 	live.out.wait(t, "New Babbage, microTech, Stanton System  [310 m/s, 21.5 km up]\n")
-	live.out.wait(t, "StantonSolarSystem > Stanton4  [")
+	live.out.wait(t, "at       Stanton System > microTech  (StantonSolarSystem > Stanton4)  [")
+	live.out.wait(t, "why      settling on New Babbage\n")
 	rec.err.wait(t, "connected")
 	time.Sleep(300 * time.Millisecond)
 	if err := rec.stop(); err != nil {
@@ -136,6 +137,31 @@ func TestRecordAndReplay(t *testing.T) {
 	frames.stop()
 	replayed.stop()
 	play.stop()
+
+	// The recording read directly, timed from its start, and a part of it.
+	read := begin(t, "places", "-raw", "-in", file)
+	if err := <-read.done; err != nil {
+		t.Fatalf("places -in: %v", err)
+	}
+	if out := read.out.String(); !strings.HasPrefix(out, "00:00.000  at       Stanton System  (StantonSolarSystem)") ||
+		!strings.Contains(out, "arrived  New Babbage, microTech, Stanton System") {
+		t.Errorf("places -in printed\n%s", out)
+	}
+	part := filepath.Join(t.TempDir(), "part.sctel")
+	cut := begin(t, "trim", "-from", "200ms", file, part)
+	if err := <-cut.done; err != nil {
+		t.Fatalf("trim: %v", err)
+	}
+	again = begin(t, "places", "-raw", "-in", part)
+	if err := <-again.done; err != nil {
+		t.Fatalf("places -in a trimmed recording: %v", err)
+	}
+	if out := again.out.String(); !strings.HasPrefix(out, "00:00.000  at") || out == read.out.String() {
+		t.Errorf("the trimmed recording printed\n%s", out)
+	}
+	if empty := begin(t, "trim", "-from", "1h", file, filepath.Join(t.TempDir(), "none.sctel")); <-empty.done == nil {
+		t.Error("trimmed to nothing without saying so")
+	}
 	for _, c := range []*command{live, rec, play, replayed, frames} {
 		if strings.Contains(c.out.String()+c.err.String(), pass) {
 			t.Error("a command printed the passphrase")
@@ -147,6 +173,7 @@ func TestMistakes(t *testing.T) {
 	for _, args := range [][]string{
 		{}, {"plcaes"}, {"record"}, {"record", "a", "b"}, {"places", "extra"},
 		{"replay", "no-such-file"}, {"replay", "-speed", "0", "x"}, {"places", "-addr", "10.0.0.5:2942"},
+		{"places", "-in", "no-such-file"}, {"trim", "a"}, {"trim", "-from", "2s", "-to", "1s", "a", "b"},
 	} {
 		if err := <-begin(t, args...).done; err == nil {
 			t.Errorf("sctel %q succeeded", args)

@@ -5,8 +5,11 @@
 *.out
 coverage.*
 
-# Recordings hold where the player went
+# Recordings hold where the player went. The flights a player agreed to
+# publish are test data; the private ones stay here.
 *.sctel
+!arrival/testdata/flights/*.sctel
+arrival/testdata/flights/private/
 
 .DS_Store
 .idea

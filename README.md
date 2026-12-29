@@ -38,7 +38,7 @@ Telemetry Passphrase to copy it.
 | Package | Purpose |
 |---|---|
 | `sctel` | The client. `Run` follows the game and reconnects; `Stream` is one connection; `Actions`, `Trigger` and `Hold` are the game's actions. |
-| `sctel/arrival` | Turns a flickering location into one arrival per place, through quantum travel and jump tunnels. It can announce a destination as quantum travel ends, before the game puts the player there, and then treats what the location reaches on the way in as part of that arrival. |
+| `sctel/arrival` | Turns a flickering location into one arrival per place, through quantum travel and jump tunnels. It can announce a destination as quantum travel ends, before the game puts the player there, and then treats what the location reaches on the way in as part of that arrival. `Detector.Trace` says why it did what it did. |
 | `sctel/recording` | Saves frames to a file and reads them back. |
 | `sctel/sctest` | A stand-in for the game, for tests. |
 | `sctel/telemetryv1` | The message types, generated from CIG's schema for 5.0. |
@@ -51,10 +51,11 @@ go install github.com/warricksothr/sctel/cmd/sctel@latest
 
 | Command | Purpose |
 |---|---|
-| `sctel places [-raw]` | Print each place on arrival, with speed and altitude. `-raw` adds every change in the reported location. |
+| `sctel places [-raw] [-in FILE]` | Print each place on arrival, with speed and altitude. `-raw` adds every change in the location and in quantum travel, and why each was or was not an arrival. `-in` reads a recording instead of the game, timed from its start. |
 | `sctel watch [-every 1s]` | Print frames as JSON, one per line. |
 | `sctel record FILE` | Save frames to a new file until Ctrl+C. |
 | `sctel replay [-speed 1] FILE` | Play a recording at the game's address, to any program that connects. |
+| `sctel trim [-from D] [-to D] IN OUT` | Save part of a recording, such as `-from 13m0s -to 13m50s`, to a new file. |
 
 It asks for the passphrase, or takes it from `SCTEL_PASSPHRASE`.
 
@@ -93,6 +94,11 @@ Every build is cgo-free (`CGO_ENABLED=0`).
 just ci        # vet, gofmt, the dependency check, tests, cross-builds
 just generate  # rebuild telemetryv1 after replacing the files in proto/
 ```
+
+Real flights are tests too: each recording in `arrival/testdata/flights`
+must announce what the `.want` file beside it says. That folder's
+[README](arrival/testdata/flights/README.md) says how to add one, and how to
+keep one private.
 
 ## License
 

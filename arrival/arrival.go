@@ -8,7 +8,8 @@
 //
 // The location also changes late for a place that ships drop out of quantum
 // travel far from, such as Levski. With Detector.Approach set, the end of the
-// travel counts as the arrival there.
+// travel counts as the arrival there, and what the location reaches in the
+// next few seconds is taken to be on the way.
 //
 // The rules are a port of the ones in Star Big Title by GrakePCH
 // (https://github.com/GrakePch/star-big-title), used under its MIT license.
@@ -39,6 +40,13 @@ const (
 	onTime = 1500 * time.Millisecond
 	// approachTimeout is how long an approach waits for a known location.
 	approachTimeout = 5 * time.Second
+	// onTheWay is how long after an approach the location is still taken to
+	// be catching up. Dropping out at Port Tressler, the game can put the
+	// player at microTech two seconds later.
+	onTheWay = 10 * time.Second
+	// maxKnown bounds the paths a Detector remembers. The game has far fewer
+	// named places than this.
+	maxKnown = 4096
 
 	// DefaultCooldown is the Cooldown of a Detector from New.
 	DefaultCooldown = time.Minute
@@ -118,12 +126,17 @@ type Detector struct {
 
 	// Approach announces the destination of a quantum travel when the travel
 	// ends there, without waiting for the game to put the player at the place.
-	// The path is then the player's location with the destination added.
+	// The path is the one the destination was last seen at, or else the
+	// player's location with the destination added. Any other arrival in the
+	// next few seconds is on the way and not announced, unless it is inside
+	// the destination.
 	Approach bool
 
 	travel     *travel
 	approach   *approach
-	approached string // announced on approach, and not reached yet
+	approached *approached // announced on approach, and not reached yet
+
+	known map[string]Path // the last path seen to each place, by its ID
 
 	recent   map[string]time.Time
 	current  []string // IDs of the location last accepted; nil until known
@@ -153,6 +166,12 @@ type approach struct {
 	since time.Time
 }
 
+// approached is a destination announced as a travel ended.
+type approached struct {
+	id string
+	at time.Time
+}
+
 // exit is the system a ship last jumped into, until it goes anywhere else.
 type exit struct {
 	system  Place
@@ -163,10 +182,11 @@ type exit struct {
 func New() *Detector { return &Detector{Cooldown: DefaultCooldown, Approach: true} }
 
 // Reset forgets where the player is, so that the next location is taken as
-// where they already were. Cooldowns are kept.
+// where they already were. Cooldowns are kept, and so are the paths seen to
+// places.
 func (d *Detector) Reset() {
 	d.current, d.pending, d.deferred, d.jump, d.exit = nil, nil, false, nil, nil
-	d.travel, d.approach, d.approached = nil, nil, ""
+	d.travel, d.approach, d.approached = nil, nil, nil
 }
 
 // Next takes the next frame and the time it arrived. When the player has just
@@ -194,17 +214,53 @@ func (d *Detector) Next(f *sctel.Frame, now time.Time) (Path, bool) {
 			return nil, false
 		default:
 			d.approach = nil
-			if path, ok = d.announce(append(here, to), now); ok {
-				d.approached = to.ID
+			if path, ok = d.announce(d.pathTo(here, to), now); ok {
+				d.approached = &approached{id: to.ID, at: now}
 			}
 			return path, ok
 		}
 	}
-	if ok && path.Here().ID == d.approached {
-		d.approached = ""
+	if !ok || d.approached == nil {
+		return path, ok
+	}
+	switch id := d.approached.id; {
+	case path.Here().ID == id:
+		// The location has caught up with what was announced.
+		d.approached = nil
 		return nil, false
+	case slices.ContainsFunc(path, func(p Place) bool { return p.ID == id }):
+		// Somewhere inside it, such as a hangar.
+		d.approached = nil
+	case now.Sub(d.approached.at) < onTheWay:
+		// On the way, such as the planet of a station.
+		return nil, false
+	default:
+		// The player went somewhere else instead.
+		d.approached = nil
 	}
 	return path, ok
+}
+
+// pathTo returns the path to a place a travel ended at. The game names only
+// the place, so the rest comes from the last time the player was there, or
+// else from where the player is now.
+func (d *Detector) pathTo(here Path, to Place) Path {
+	if p, ok := d.known[to.ID]; ok && p[0].ID == here[0].ID {
+		return append(slices.Clone(p[:len(p)-1]), to)
+	}
+	return append(here, to)
+}
+
+// learn remembers the path to every place in a path.
+func (d *Detector) learn(path Path) {
+	if d.known == nil || len(d.known) >= maxKnown {
+		d.known = make(map[string]Path)
+	}
+	for i, p := range path {
+		if p.ID != "" && p.Name != "" {
+			d.known[p.ID] = slices.Clone(path[:i+1])
+		}
+	}
 }
 
 // follow watches for a quantum travel that ends where it was going.
@@ -212,7 +268,7 @@ func (d *Detector) follow(f *sctel.Frame, now time.Time) {
 	q := f.GetVehicle().GetState().GetQuantumTravel()
 	switch q.GetState() {
 	case telemetryv1.QuantumTravelState_QUANTUM_TRAVEL_STATE_TRAVELING:
-		d.approach, d.approached = nil, ""
+		d.approach, d.approached = nil, nil
 		if to := placeOf(q.GetDestination()); to.ID != "" && to.Name != "" && q.EtaSeconds != nil {
 			// The game clears the time left early when a travel is cut short,
 			// which leaves the last plan standing, still in the future.
@@ -259,6 +315,7 @@ func (d *Detector) reached(f *sctel.Frame, now time.Time) (Path, bool) {
 	d.jump = nil
 	if d.current == nil || menu {
 		d.current = ids
+		d.learn(path)
 		if !d.atExit(path) {
 			d.exit = nil
 		}
@@ -284,6 +341,7 @@ func (d *Detector) reached(f *sctel.Frame, now time.Time) (Path, bool) {
 			return nil, false
 		}
 		d.current = ids
+		d.learn(path)
 		if d.atExit(path) {
 			if here.IsGateway() {
 				d.exit.gateway = here.ID
@@ -345,6 +403,7 @@ func (d *Detector) leaveTunnel(f *sctel.Frame, path Path, ids []string, now time
 	// Accept the location even on a timeout, so the gateway is not announced
 	// late.
 	d.current, d.jump = ids, nil
+	d.learn(path)
 	d.exit = &exit{system: system}
 	if i := slices.IndexFunc(path, Place.IsGateway); i >= 0 {
 		d.exit.gateway = path[i].ID

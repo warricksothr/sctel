@@ -38,7 +38,7 @@ Telemetry Passphrase to copy it.
 | Package | Purpose |
 |---|---|
 | `sctel` | The client. `Run` follows the game and reconnects; `Stream` is one connection; `Actions`, `Trigger` and `Hold` are the game's actions. |
-| `sctel/arrival` | Turns a flickering location into one arrival per place, through quantum travel and jump tunnels. It can announce a destination as quantum travel ends, before the game puts the player there. |
+| `sctel/arrival` | Turns a flickering location into one arrival per place, through quantum travel and jump tunnels. It can announce a destination as quantum travel ends, before the game puts the player there, and then treats what the location reaches on the way in as part of that arrival. |
 | `sctel/recording` | Saves frames to a file and reads them back. |
 | `sctel/sctest` | A stand-in for the game, for tests. |
 | `sctel/telemetryv1` | The message types, generated from CIG's schema for 5.0. |

@@ -162,6 +162,47 @@ func TestApproach(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) { run(t, New(), steps) })
 	}
+
+	// From a recording at Port Tressler: the game reports only the system as
+	// the ship drops out, and microTech two seconds later.
+	stanton, mt := []string{"StantonSolarSystem"}, []string{"StantonSolarSystem", "Stanton4"}
+	port := []string{"StantonSolarSystem", "Stanton4", "PortTressler"}
+	crusader := []string{"StantonSolarSystem", "Stanton2"}
+	dropOut := []step{
+		{0, at(stanton), ""}, {100, at(stanton, toward("PortTressler", .1)), ""},
+		{200, at(stanton, quantumIs(cooldown)), ""}, {700, at(stanton), "PortTressler"},
+	}
+	for name, steps := range map[string][]step{
+		"the planet of a station is on the way": {
+			{2700, at(mt), ""}, {3200, at(mt), ""}, {9000, at(port), ""}, {9500, at(port), ""}, {9600, at(port), ""},
+		},
+		"a hangar inside the station is not on the way": {
+			{2700, at(append(port, "Hangar")), ""}, {3200, at(append(port, "Hangar")), "Hangar"},
+		},
+		"somewhere else, after a while, is": {
+			{20000, at(crusader), ""}, {20500, at(crusader), "Stanton2"},
+			// So the station is new again once the cooldown is over.
+			{80000, at(mt), ""}, {80500, at(mt), "Stanton4"}, {81000, at(port), ""}, {81500, at(port), "PortTressler"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) { run(t, New(), append(slices.Clone(dropOut), steps...)) })
+	}
+
+	t.Run("the path to a place seen before", func(t *testing.T) {
+		d := New()
+		calliope := []string{"StantonSolarSystem", "Stanton4", "Stanton4a"}
+		run(t, d, []step{{0, at(stanton), ""}, {100, at(calliope), ""}, {600, at(calliope), "Stanton4a"}})
+		d.Reset() // a reconnect keeps what was seen
+		start := time.Unix(1_800_000_000, 0)
+		var path Path
+		for i, f := range []*sctel.Frame{at(stanton), at(stanton, toward("Stanton4a", .1)), at(stanton), at(stanton)} {
+			path, _ = d.Next(f, start.Add(time.Duration(70+i)*time.Second))
+		}
+		if want := []string{"StantonSolarSystem", "Stanton4", "Stanton4a"}; !slices.Equal(ids(path), want) {
+			t.Errorf("announced %v, want %v", ids(path), want)
+		}
+	})
+
 	d := New()
 	start := time.Unix(1_800_000_000, 0)
 	d.Next(at(nyx), start)
@@ -171,6 +212,14 @@ func TestApproach(t *testing.T) {
 	if len(path) != 2 || path.Around()[0].ID != "NyxSolarSystem" {
 		t.Errorf("Levski is announced as %v", path)
 	}
+}
+
+func ids(p Path) []string {
+	var out []string
+	for _, x := range p {
+		out = append(out, x.ID)
+	}
+	return out
 }
 
 func TestCooldown(t *testing.T) {
